@@ -125,6 +125,24 @@ jobs:
             }
             Write-Host "$name logical $size bytes, stored $disk bytes excluding shared WebView2 runtime"
           }
+          function Show-FolioWindows {
+            foreach ($proc in (Get-Process | Where-Object { $_.ProcessName -like 'Folio*' -or $_.ProcessName -eq 'node' })) {
+              Write-Host "PID $($proc.Id) $($proc.ProcessName) handle $($proc.MainWindowHandle) title $($proc.MainWindowTitle)"
+            }
+            Add-Type -AssemblyName UIAutomationClient
+            Add-Type -AssemblyName UIAutomationTypes
+            $root = [Windows.Automation.AutomationElement]::RootElement
+            foreach ($window in $root.FindAll([Windows.Automation.TreeScope]::Children,[Windows.Automation.Condition]::TrueCondition)) {
+              if ($window.Current.Name -match 'Folio|WebView|Error|\.NET') {
+                Write-Host "Window $($window.Current.ProcessId) $($window.Current.Name) enabled $($window.Current.IsEnabled)"
+                if ($window.Current.ClassName -eq '#32770' -or $window.Current.Name -match 'Error|\.NET') {
+                  foreach ($child in $window.FindAll([Windows.Automation.TreeScope]::Children,[Windows.Automation.Condition]::TrueCondition)) {
+                    Write-Host "Dialog $($child.Current.Name)"
+                  }
+                }
+              }
+            }
+          }
           function Measure-Launch($process, $title, $timer) {
             do {
               Start-Sleep -Milliseconds 200
@@ -201,10 +219,13 @@ jobs:
             }
             try {
               Measure-Launch $process $title $timer
+              Write-Host "Launched $name with PID $($process.Id)"
               if (!(Test-Path "$profileRoot\WebView")) { throw 'Expected an isolated preview profile' }
               if ($app -eq 'PDF') {
                 $second = Start-Process $exe -ArgumentList ('"' + "$samples\input.pdf" + '"') -PassThru
+                Write-Host "Primary PID $($process.Id), second PID $($second.Id)"
                 if (!$second.WaitForExit(15000) -or $second.ExitCode) { throw 'Unable to forward a second file' }
+                Write-Host "Second exit $($second.ExitCode)"
                 for ($i=0; $i -lt 60 -and !$process.MainWindowTitle.Contains('input.pdf'); $i++) {
                   Start-Sleep -Milliseconds 200
                   $process.Refresh()
@@ -217,10 +238,18 @@ jobs:
               Set-Content -LiteralPath $marker -Value $token -NoNewline
               Invoke-Setup $setup 2
               if ($process.HasExited -or !(Test-Path $exe)) { throw 'Setup did not protect the running preview' }
+            } catch {
+              Write-Host "Launch assertion: $_"
+              Show-FolioWindows
+              throw
             } finally {
               if (!$process.HasExited) {
                 $process.Refresh()
-                if (!$process.CloseMainWindow() -or !$process.WaitForExit(30000)) { throw "$name did not close normally" }
+                Write-Host "Closing $name PID $($process.Id), title $($process.MainWindowTitle)"
+                if (!$process.CloseMainWindow() -or !$process.WaitForExit(12000)) {
+                  Show-FolioWindows
+                  throw "$name did not close normally"
+                }
               }
             }
             if ($app -eq 'PDF') {
@@ -266,10 +295,18 @@ jobs:
             }
             try {
               Measure-Launch $process $title $timer
+            } catch {
+              Write-Host "Launch assertion: $_"
+              Show-FolioWindows
+              throw
             } finally {
               if (!$process.HasExited) {
                 $process.Refresh()
-                if (!$process.CloseMainWindow() -or !$process.WaitForExit(30000)) { throw "$name did not close normally" }
+                Write-Host "Closing $name PID $($process.Id), title $($process.MainWindowTitle)"
+                if (!$process.CloseMainWindow() -or !$process.WaitForExit(12000)) {
+                  Show-FolioWindows
+                  throw "$name did not close normally"
+                }
               }
             }
             Invoke-Setup "$folder\Uninstall Folio $app.exe" 0
