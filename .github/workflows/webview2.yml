@@ -107,6 +107,8 @@ jobs:
           Add-Type -Name Disk -Namespace Win -MemberDefinition @'
           [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
           public static extern uint GetCompressedFileSizeW(string name, System.IntPtr high);
+          [System.Runtime.InteropServices.DllImport("user32.dll")]
+          public static extern bool ShowWindowAsync(System.IntPtr window, int mode);
           '@
           function Invoke-Setup($path, $expected) {
             $installer = Start-Process $path -ArgumentList '/S' -PassThru
@@ -162,6 +164,38 @@ jobs:
             $resident = ($perf | Where-Object IDProcess -in $ids | Measure-Object WorkingSetPrivate -Sum).Sum
             Write-Host "$name process tree private working set $resident bytes"
             Write-Host "$name first document title after $($timer.ElapsedMilliseconds) ms, $bytes private bytes across $($ids.Count) processes 2 s later"
+          }
+          function Measure-Reopen($label,$exe,$app,$samples) {
+            $name = "$label reopen"
+            Start-Sleep -Seconds 2
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            if ($app -eq 'PDF') {
+              $process = Start-Process $exe -ArgumentList ('"' + "$samples\edited.pdf" + '"') -PassThru
+              $title = 'edited.pdf'
+            } else {
+              $process = Start-Process $exe -PassThru
+              $title = ' · Folio Reader'
+            }
+            try {
+              Measure-Launch $process $title $timer
+              if (![Win.Disk]::ShowWindowAsync($process.MainWindowHandle,6)) { throw 'Minimize request failed' }
+              Start-Sleep -Seconds 6
+              $list = Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,PrivatePageCount
+              $ids = @($process.Id)
+              do {
+                $children = @($list | Where-Object { $_.ParentProcessId -in $ids -and $_.ProcessId -notin $ids })
+                foreach ($child in $children) { $ids += $child.ProcessId }
+              } while ($children.Count)
+              $perf = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Property IDProcess,WorkingSetPrivate
+              $resident = ($perf | Where-Object IDProcess -in $ids | Measure-Object WorkingSetPrivate -Sum).Sum
+              $bytes = ($list | Where-Object ProcessId -in $ids | Measure-Object PrivatePageCount -Sum).Sum
+              Write-Host "$label minimized for 6s private working set $resident bytes, committed $bytes bytes"
+            } finally {
+              if (!$process.HasExited) {
+                $process.Refresh()
+                if (!$process.CloseMainWindow() -or !$process.WaitForExit(15000)) { throw "$name did not close normally" }
+              }
+            }
           }
           function Test-PdfCommands($dir, $samples) {
             $cli = "$dir\folio.cmd"
@@ -271,6 +305,7 @@ jobs:
               if (!(Test-Path $link)) { throw 'No legacy library export shortcut' }
               Copy-Item -LiteralPath "$folder\Folio-Reader-Export.exe" -Destination "$env:RUNNER_TEMP\Folio-Reader-Export.exe"
             }
+            Measure-Reopen $name $exe $app $samples
             Invoke-Setup $remove 0
             for ($i=0; $i -lt 30 -and (Test-Path $exe); $i++) { Start-Sleep 1 }
             if ((Test-Path $exe) -or (Get-Content "$folder\keep.txt" -Raw) -ne $token -or (Get-Content $marker -Raw) -ne $token) { throw 'Uninstall failed or removed the profile' }
@@ -309,6 +344,7 @@ jobs:
                 }
               }
             }
+            Measure-Reopen $name $exe $app $samples
             Invoke-Setup "$folder\Uninstall Folio $app.exe" 0
           }
 
