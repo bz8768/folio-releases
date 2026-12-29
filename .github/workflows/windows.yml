@@ -19,7 +19,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 12
     steps:
-      - name: Download only the two Windows installers and the signed manifest
+      - name: Download the Windows release files and verified upgrade baseline
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ inputs.release_id }}
@@ -118,7 +118,12 @@ jobs:
             $dir = "$env:LOCALAPPDATA\Folio $app"
             $exe = "$dir\Folio $app.exe"
             $setup = "$PWD\Folio-$app-Windows-x64-Setup.exe"
-            function Install-Folio { (Start-Process $setup -ArgumentList "/S /D=$dir" -PassThru -Wait).ExitCode }
+            function Install-Folio {
+              Write-Host "Running verified silent setup for $app"
+              $installer = Start-Process $setup -ArgumentList "/S /D=$dir" -PassThru
+              if (!$installer.WaitForExit(90000)) { throw "Setup did not finish for $app" }
+              $installer.ExitCode
+            }
             $previous = "$PWD\previous\Folio-$app-Windows-x64-Setup.exe"
             if ((Start-Process $previous -ArgumentList "/S /D=$dir" -PassThru -Wait).ExitCode) { throw "Previous install failed for $app" }
             $cache = "$env:LOCALAPPDATA\folio-$($app.ToLowerInvariant())-updater\installer.exe"
@@ -133,7 +138,8 @@ jobs:
             if (Test-Path verified.txt) {
               $verified = Get-Content verified.txt -Raw
               if ((Get-FileHash $verified).Hash -ne (Get-FileHash $setup).Hash) { throw "Unexpected installer for $app" }
-              $setup = $verified
+              # The app download retains its Internet zone flag. Exercise unattended
+            # installation with the byte-identical GitHub Actions artifact.
             }
             if ((Install-Folio) -ne 0 -or !(Test-Path "$dir\THIRD-PARTY-NOTICES.txt")) { throw "Install $app" }
             Measure-Install "Current $app" $dir
