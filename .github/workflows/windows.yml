@@ -1,0 +1,105 @@
+name: Verify Windows downloads
+run-name: Verify release ${{ inputs.release_id }} · ${{ inputs.manifest_sha256 }}
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: GitHub release ID
+        required: true
+      manifest_sha256:
+        description: SHA-256 of Folio-Windows.json on the signing Mac
+        required: true
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - name: Download only the two Windows installers and the signed manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          EXPECTED: ${{ inputs.manifest_sha256 }}
+        run: |
+          if ($env:RELEASE_ID -notmatch '^\d+$' -or $env:EXPECTED -notmatch '^[a-f0-9]{64}$') { throw 'Invalid input' }
+          $repo = "repos/$env:GITHUB_REPOSITORY/releases"
+          $release = gh api "$repo/$env:RELEASE_ID" | ConvertFrom-Json
+          foreach ($name in @('Folio-Windows.json', 'Folio-PDF-Windows-x64-Setup.exe', 'Folio-Reader-Windows-x64-Setup.exe')) {
+            $asset = $release.assets | Where-Object name -eq $name
+            if (!$asset) { throw "Missing $name" }
+            gh api "$repo/assets/$($asset.id)" -H 'Accept: application/octet-stream' > $name
+            if ($LASTEXITCODE -ne 0) { throw "Download failed for $name" }
+          }
+          if ((Get-FileHash Folio-Windows.json).Hash -ne $env:EXPECTED) { throw 'Unexpected update feed' }
+      - name: Verify update signature and both installers before running either
+        run: |
+          @'
+          const fs = require('node:fs'), crypto = require('node:crypto')
+          const {payload, signature} = JSON.parse(fs.readFileSync('Folio-Windows.json'))
+          const data = Buffer.from(payload, 'base64')
+          const key = crypto.createPublicKey({
+            format:'der', type:'spki',
+            key:Buffer.from('MCowBQYDK2VwAyEAP0yYNT0HfHPC4hxN2imV+6jMIAGVCmDpfORh7JOfhR0=', 'base64')
+          })
+          if (!crypto.verify(null, data, key, Buffer.from(signature, 'base64'))) throw Error('Invalid feed signature')
+          const {apps, tag} = JSON.parse(data)
+          for (const app of ['PDF', 'Reader']) {
+            const bytes = fs.readFileSync('Folio-'+app+'-Windows-x64-Setup.exe')
+            const {size, sha256, version} = apps[app.toLowerCase()]
+            if (bytes.length !== size || crypto.createHash('sha256').update(bytes).digest('hex') !== sha256) throw Error(app)
+            console.log(tag, app, version, sha256)
+          }
+          '@ | node
+          if ($LASTEXITCODE -ne 0) { throw 'Invalid Windows downloads' }
+      - name: Install, check each bundled updater, exercise PDF commands, launch, upgrade and remove
+        run: |
+          @'
+          const fs = require('node:fs'), path = require('node:path')
+          const archive = path.join(path.dirname(process.execPath), 'resources', 'app.asar')
+          const {readUpdate} = require(path.join(archive, 'updates.cjs'))
+          const {version, folio} = require(path.join(archive, 'package.json'))
+          const key = fs.readFileSync(path.join(archive, 'update-public.pem'))
+          const check = v => readUpdate(fs.readFileSync('Folio-Windows.json'), key, folio, v)
+          if (check('0.0.0').version !== version || check(version) !== null) throw Error('Incorrect update version')
+          if (folio === 'pdf') fs.copyFileSync(path.join(archive, 'ui', 'pdf', 'practice.pdf'), 'practice.pdf')
+          console.log('Verified installed update client', folio, version)
+          '@ | Set-Content -Encoding utf8 check.cjs
+          foreach ($app in @('PDF','Reader')) {
+            $dir = "$env:RUNNER_TEMP\Folio $app"
+            $exe = "$dir\Folio $app.exe"
+            $setup = "$PWD\Folio-$app-Windows-x64-Setup.exe"
+            function Install-Folio { (Start-Process $setup -ArgumentList "/S /D=$dir" -PassThru -Wait).ExitCode }
+            if ((Install-Folio) -ne 0 -or !(Test-Path "$dir\THIRD-PARTY-NOTICES.txt")) { throw "Install $app" }
+            try {
+              $env:ELECTRON_RUN_AS_NODE = '1'
+              & $exe "$PWD\check.cjs" | Write-Output
+              if ($LASTEXITCODE -ne 0) { throw "Update client failed for $app" }
+            } finally { Remove-Item Env:ELECTRON_RUN_AS_NODE }
+            if ($app -eq 'PDF') {
+              $report = & "$dir\folio.cmd" preflight "$PWD\practice.pdf" | ConvertFrom-Json
+              if ($LASTEXITCODE -ne 0 -or !$report.streamBytes.pageContent) { throw 'Preflight failed' }
+              & "$dir\folio.cmd" replace "$PWD\practice.pdf" --page 1 --query 'white thread' --replacement 'red ribbon' -o "$PWD\edited.pdf"
+              if ($LASTEXITCODE -ne 0) { throw 'PDF editing failed' }
+              $text = & "$dir\folio.cmd" text "$PWD\edited.pdf" --page 1 --raw
+              if (($text -join ' ') -notmatch 'red ribbon') { throw 'PDF readback failed' }
+              $process = Start-Process $exe -ArgumentList ('"' + "$PWD\edited.pdf" + '"') -PassThru
+              $title = 'edited.pdf'
+            } else {
+              $process = Start-Process $exe -PassThru
+              $title = ' · Folio Reader'
+            }
+            for ($i=0; $i -lt 45; $i++) {
+              Start-Sleep 1
+              $process.Refresh()
+              if ($process.HasExited) { throw "Early exit for $app" }
+              if ($process.MainWindowTitle.Contains($title)) { break }
+            }
+            if ($i -eq 45) { throw "Launch failed for $app" }
+            if ((Install-Folio) -eq 0 -or $process.HasExited) { throw "Setup failed to protect $app" }
+            if (!$process.CloseMainWindow() -or !$process.WaitForExit(30000)) { throw "Close failed for $app" }
+            if ((Install-Folio) -ne 0 -or !(Test-Path $exe)) { throw "Upgrade failed for $app" }
+            $remove = Start-Process "$dir\Uninstall Folio $app.exe" -ArgumentList '/S' -PassThru -Wait
+            if ($remove.ExitCode -ne 0) { throw "Uninstall failed for $app" }
+            Write-Host "Verified installation, launch, running-app protection, replacement and removal of Folio $app"
+          }
