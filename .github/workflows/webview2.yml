@@ -1,0 +1,226 @@
+name: Verify WebView2 preview downloads
+run-name: Verify WebView2 ${{ inputs.release_id }} · ${{ inputs.manifest_sha256 }}
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: GitHub release ID
+        required: true
+        type: string
+      manifest_sha256:
+        description: SHA-256 of Folio-WebView2.json on the signing Mac
+        required: true
+        type: string
+# A draft needs push access. Only the download step receives the token.
+# No checkout, third-party actions or writes to the repository.
+permissions:
+  contents: write
+jobs:
+  install:
+    if: github.ref == 'refs/heads/main' && github.repository == 'bz8768/folio-releases' && github.actor == 'bz8768' && github.triggering_actor == github.actor
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - name: Retrieve the preview release on a disposable GitHub runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          EXPECTED: ${{ inputs.manifest_sha256 }}
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Only GitHub-hosted VMs are supported' }
+          if ($env:RELEASE_ID -notmatch '^\d+$' -or $env:EXPECTED -notmatch '^[a-f0-9]{64}$') { throw 'Invalid input' }
+          $api = "repos/$env:GITHUB_REPOSITORY/releases"
+          $release = gh api "$api/$env:RELEASE_ID" | ConvertFrom-Json
+          if (!$release.prerelease -or $LASTEXITCODE -or $release.id -ne [long]$env:RELEASE_ID) { throw 'Could not read release' }
+          $release.tag_name | Set-Content -Encoding utf8 release-tag.txt
+          foreach ($name in @('Folio-WebView2.json','Folio-PDF-WebView2-Windows-x64-Setup.exe','Folio-Reader-WebView2-Windows-x64-Setup.exe')) {
+            $files = @($release.assets | Where-Object name -ceq $name)
+            if ($files.Count -ne 1 -or $files[0].state -ne 'uploaded') { throw "Expected one $name" }
+            gh api "$api/assets/$($files[0].id)" -H 'Accept: application/octet-stream' > $name
+            if ($LASTEXITCODE) { throw "Download failed for $name" }
+          }
+          if ((Get-FileHash Folio-WebView2.json).Hash -ne $env:EXPECTED) { throw 'Unexpected preview feed' }
+
+      - name: Check both installers against the signed WebView2 channel
+        run: |
+          @'
+          const fs = require('node:fs'), crypto = require('node:crypto'), assert = require('node:assert/strict')
+          const decode = input => {
+            const bytes = Buffer.from(input, 'base64')
+            assert.equal(bytes.toString('base64'), input)
+            return bytes
+          }
+          const manifest = fs.readFileSync('Folio-WebView2.json')
+          assert.ok(manifest.length > 0 && manifest.length <= 16384)
+          const {payload, signature} = JSON.parse(manifest)
+          const data = decode(payload)
+          const key = crypto.createPublicKey({format:'der', type:'spki',
+            key:decode('MCowBQYDK2VwAyEAP0yYNT0HfHPC4hxN2imV+6jMIAGVCmDpfORh7JOfhR0=')})
+          assert.ok(crypto.verify(null, data, key, decode(signature)), 'Invalid preview signature')
+          const {apps, tag, schema} = JSON.parse(data)
+          assert.equal(schema, 1)
+          assert.equal(tag, fs.readFileSync('release-tag.txt','utf8').trim())
+          assert.match(tag, /^v\d{4}\.\d{2}\.\d{2}\.\d{1,6}$/)
+          for (const product of ['PDF','Reader']) {
+            const id = product.toLowerCase(), item = apps[id]
+            assert.equal(item.runtime, 'webview2')
+            assert.equal(item.id, id)
+            assert.match(item.version, /^(0|[1-9]\d{0,4})(\.(0|[1-9]\d{0,4})){2}$/)
+            const file = 'Folio-'+product+'-WebView2-Windows-x64-Setup.exe'
+            assert.ok(item.size > 0 && item.size <= 512 * 1024 * 1024)
+            assert.equal(fs.statSync(file).size, item.size)
+            assert.equal(crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'), item.sha256)
+            fs.writeFileSync(id+'-version.txt', item.version)
+            console.log(tag, product, item.version, item.size, 'download bytes', item.sha256)
+          }
+          '@ | node
+          if ($LASTEXITCODE) { throw 'Invalid preview release' }
+
+      - name: Confirm the shared Microsoft WebView2 runtime on this VM
+        run: |
+          function Find-WebViewRuntime {
+            foreach ($base in @(${env:ProgramFiles(x86)},$env:LOCALAPPDATA)) {
+              Get-ChildItem "$base\Microsoft\EdgeWebView\Application\*\msedgewebview2.exe" -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.VersionInfo.ProductMajorPart -ge 130 }
+            }
+          }
+          if (!(Find-WebViewRuntime)) {
+            $install = "$env:RUNNER_TEMP\MicrosoftEdgeWebview2Setup.exe"
+            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $install -TimeoutSec 90
+            $cert = Get-AuthenticodeSignature -FilePath $install
+            if ($cert.Status -ne 'Valid' -or $cert.SignerCertificate.GetNameInfo('SimpleName',$false) -ne 'Microsoft Corporation') {
+              throw 'Unexpected Microsoft bootstrapper signature'
+            }
+            $runtime = Start-Process $install -ArgumentList '/silent /install' -PassThru -Wait
+            if ($runtime.ExitCode -or !(Find-WebViewRuntime)) { throw 'WebView2 setup failed' }
+          }
+          Find-WebViewRuntime | ForEach-Object { Write-Host "WebView2 $($_.VersionInfo.ProductVersion)" }
+
+      - name: Install and launch previews, exercise the PDF CLI and MCP, then test upgrades and removal
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -Name Disk -Namespace Win -MemberDefinition @'
+          [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
+          public static extern uint GetCompressedFileSizeW(string name, System.IntPtr high);
+          '@
+          function Invoke-Setup($path, $expected) {
+            $installer = Start-Process $path -ArgumentList '/S' -PassThru
+            if (!$installer.WaitForExit(90000) -or $installer.ExitCode -ne $expected) {
+              throw "Expected setup exit $expected, got $($installer.ExitCode)"
+            }
+          }
+          function Measure-Install($folder) {
+            $size = 0L
+            $disk = 0L
+            foreach ($file in Get-ChildItem -LiteralPath $folder -File -Recurse -Force) {
+              $bytes = [Win.Disk]::GetCompressedFileSizeW($file.FullName, [IntPtr]::Zero)
+              if ($bytes -eq 4294967295) { throw 'Unable to measure file' }
+              $size += $file.Length
+              $disk += $bytes
+            }
+            Write-Host "$name logical $size bytes, stored $disk bytes excluding shared WebView2 runtime"
+          }
+          function Measure-Launch($process, $title, $timer) {
+            do {
+              Start-Sleep -Milliseconds 200
+              $process.Refresh()
+              if ($process.HasExited -or $timer.Elapsed.TotalSeconds -gt 60) { throw "$name failed to open $title" }
+            } until ($process.MainWindowHandle -ne 0 -and $process.MainWindowTitle.Contains($title))
+            $timer.Stop()
+            Start-Sleep -Seconds 2
+            $list = Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,PrivatePageCount
+            $ids = @($process.Id)
+            do {
+              $children = @($list | Where-Object { $_.ParentProcessId -in $ids -and $_.ProcessId -notin $ids })
+              foreach ($child in $children) { $ids += $child.ProcessId }
+            } while ($children.Count)
+            $bytes = ($list | Where-Object ProcessId -in $ids | Measure-Object PrivatePageCount -Sum).Sum
+            Write-Host "$name first document title after $($timer.ElapsedMilliseconds) ms, $bytes private bytes across $($ids.Count) processes 2 s later"
+          }
+          function Test-PdfCommands($dir, $samples) {
+            $cli = "$dir\folio.cmd"
+            $source = "$samples\input.pdf"
+            Copy-Item -LiteralPath "$dir\ui\pdf\practice.pdf" -Destination $source
+            $report = & $cli preflight $source | ConvertFrom-Json
+            if ($LASTEXITCODE -or !$report.streamBytes.pageContent) { throw 'PDF preflight failed' }
+            & $cli replace $source --page 1 --query 'white thread' --replacement 'red ribbon' -o "$samples\edited.pdf"
+            if ($LASTEXITCODE) { throw 'CLI edit failed' }
+            $text = & $cli text "$samples\edited.pdf" --page 1 --raw
+            if ($LASTEXITCODE -or ($text -join ' ') -notmatch 'red ribbon') { throw 'CLI readback failed' }
+            $requests = @(
+              '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"Preview test","version":"1"}}}'
+              '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+              '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+              '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pdf_search","arguments":{"path":"input.pdf","query":"white thread"}}}'
+              '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pdf_replace","arguments":{"path":"input.pdf","page":1,"query":"white thread","replacement":"blue ribbon","output":"output.pdf"}}}'
+            )
+            $read = @($requests | & $cli mcp --root $samples | ForEach-Object { $_ | ConvertFrom-Json })
+            if ($LASTEXITCODE -or $read.Count -ne 4 -or $read[1].result.tools.Count -ne 6 -or
+                $read[2].result.structuredContent.matches[0].page -ne 1 -or !$read[3].error -or (Test-Path "$samples\output.pdf")) {
+              throw 'Expected read-only MCP search and refusal to edit'
+            }
+            $write = @($requests | & $cli mcp --root $samples --allow-write | ForEach-Object { $_ | ConvertFrom-Json })
+            if ($LASTEXITCODE -or $write.Count -ne 4 -or $write[1].result.tools.Count -ne 15 -or
+                $write[3].result.isError -or !(Test-Path "$samples\output.pdf")) { throw 'MCP edit failed' }
+            $text = & $cli text "$samples\output.pdf" --page 1 --raw
+            if ($LASTEXITCODE -or ($text -join ' ') -notmatch 'blue ribbon') { throw 'MCP readback failed' }
+            Write-Host 'Verified PDF preflight, CLI edit, read-only MCP refusal, 6/15 tools, MCP edit and readback'
+          }
+          $samples = "$env:RUNNER_TEMP\Preview samples"
+          New-Item -ItemType Directory -Path $samples | Out-Null
+          foreach ($app in @('PDF','Reader')) {
+            $name = "Folio $app Preview"
+            $id = $app.ToLowerInvariant()
+            $folder = "$env:LOCALAPPDATA\Programs\$name"
+            $profileRoot = "$env:LOCALAPPDATA\Folio\WebView2 Preview\$id"
+            if ((Test-Path $folder) -or (Test-Path $profileRoot)) { throw "Expected a fresh $app preview profile" }
+            $exe = "$folder\$name.exe"
+            $remove = "$folder\Uninstall $name.exe"
+            $setup = "$PWD\Folio-$app-WebView2-Windows-x64-Setup.exe"
+            $version = Get-Content -LiteralPath "$id-version.txt" -Raw
+            Invoke-Setup $setup 0
+            if (!(Test-Path $remove) -or !(Test-Path "$folder\THIRD-PARTY-NOTICES.txt") -or
+                (Get-Item $exe).VersionInfo.ProductVersion -ne $version) { throw "Incorrect $name installation" }
+            Measure-Install $folder
+            if ($app -eq 'PDF') { Test-PdfCommands $folder $samples }
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            if ($app -eq 'PDF') {
+              $process = Start-Process $exe -ArgumentList ('"' + "$samples\edited.pdf" + '"') -PassThru
+              $title = 'edited.pdf'
+            } else {
+              $process = Start-Process $exe -PassThru
+              $title = ' · Folio Reader'
+            }
+            try {
+              Measure-Launch $process $title $timer
+              if (!(Test-Path "$profileRoot\WebView")) { throw 'Expected an isolated preview profile' }
+              $marker = "$profileRoot\synthetic.txt"
+              $token = [guid]::NewGuid().ToString('N')
+              Set-Content -LiteralPath $marker -Value $token -NoNewline
+              Invoke-Setup $setup 2
+              if ($process.HasExited -or !(Test-Path $exe)) { throw 'Setup did not protect the running preview' }
+            } finally {
+              if (!$process.HasExited) {
+                $process.Refresh()
+                if (!$process.CloseMainWindow() -or !$process.WaitForExit(30000)) { throw "$name did not close normally" }
+              }
+            }
+            if ($app -eq 'PDF') {
+              $worker = Start-Process "$folder\node.exe" -ArgumentList '-e "setTimeout(()=>{},30000)"' -PassThru
+              try {
+                Invoke-Setup $setup 2
+                if ($worker.HasExited) { throw 'Unexpected exit of the command-line process' }
+              } finally {
+                if (!$worker.HasExited) { $worker.Kill(); $worker.WaitForExit() }
+              }
+            }
+            Set-Content -LiteralPath "$folder\keep.txt" -Value $token -NoNewline
+            Invoke-Setup $setup 0
+            if ((Get-Item $exe).VersionInfo.ProductVersion -ne $version -or (Get-Content $marker -Raw) -ne $token) {
+              throw 'Unexpected version or profile loss during reinstall'
+            }
+            Invoke-Setup $remove 0
+            for ($i=0; $i -lt 30 -and (Test-Path $exe); $i++) { Start-Sleep 1 }
+            if ((Test-Path $exe) -or (Get-Content "$folder\keep.txt" -Raw) -ne $token -or (Get-Content $marker -Raw) -ne $token) { throw 'Uninstall failed or removed the profile' }
+            Write-Host "Verified $name $version launch, running app protection, reinstallation, uninstall and profile retention"
+          }
