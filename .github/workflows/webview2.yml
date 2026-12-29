@@ -41,6 +41,11 @@ jobs:
           }
           if ((Get-FileHash Folio-WebView2.json).Hash -ne $env:EXPECTED) { throw 'Unexpected preview feed' }
 
+          gh release download v2026.12.29.2 -R bz8768/folio-releases -p '*-Setup.exe' --dir baseline
+          if ($LASTEXITCODE -or
+              (Get-FileHash baseline/Folio-PDF-Windows-x64-Setup.exe).Hash -ne 'a3f31f22fac490b5b7edea1d1a4df98c2b5a2e5c96adfa1ec83be72fcea7bf16' -or
+              (Get-FileHash baseline/Folio-Reader-Windows-x64-Setup.exe).Hash -ne '8cb636260beb8f845b614a730744ce5217ce5a47568f9388e8a74c07f497bf3f') { throw 'Unexpected stable installer' }
+
       - name: Check both installers against the signed WebView2 channel
         run: |
           @'
@@ -135,6 +140,9 @@ jobs:
               foreach ($child in $children) { $ids += $child.ProcessId }
             } while ($children.Count)
             $bytes = ($list | Where-Object ProcessId -in $ids | Measure-Object PrivatePageCount -Sum).Sum
+            $perf = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Property IDProcess,WorkingSetPrivate -ErrorAction SilentlyContinue
+            $resident = ($perf | Where-Object IDProcess -in $ids | Measure-Object WorkingSetPrivate -Sum).Sum
+            Write-Host "$name process tree private working set $resident bytes"
             Write-Host "$name first document title after $($timer.ElapsedMilliseconds) ms, $bytes private bytes across $($ids.Count) processes 2 s later"
           }
           function Test-PdfCommands($dir, $samples) {
@@ -194,6 +202,16 @@ jobs:
             try {
               Measure-Launch $process $title $timer
               if (!(Test-Path "$profileRoot\WebView")) { throw 'Expected an isolated preview profile' }
+              if ($app -eq 'PDF') {
+                $second = Start-Process $exe -ArgumentList ('"' + "$samples\input.pdf" + '"') -PassThru
+                if (!$second.WaitForExit(15000) -or $second.ExitCode) { throw 'Unable to forward a second file' }
+                for ($i=0; $i -lt 60 -and !$process.MainWindowTitle.Contains('input.pdf'); $i++) {
+                  Start-Sleep -Milliseconds 200
+                  $process.Refresh()
+                }
+                if (!$process.MainWindowTitle.Contains('input.pdf')) { throw 'Second launch did not open a tab' }
+                Write-Host 'Verified second PDF launch opened in the first window'
+              }
               $marker = "$profileRoot\synthetic.txt"
               $token = [guid]::NewGuid().ToString('N')
               Set-Content -LiteralPath $marker -Value $token -NoNewline
@@ -223,4 +241,31 @@ jobs:
             for ($i=0; $i -lt 30 -and (Test-Path $exe); $i++) { Start-Sleep 1 }
             if ((Test-Path $exe) -or (Get-Content "$folder\keep.txt" -Raw) -ne $token -or (Get-Content $marker -Raw) -ne $token) { throw 'Uninstall failed or removed the profile' }
             Write-Host "Verified $name $version launch, running app protection, reinstallation, uninstall and profile retention"
+          }
+          # Run the stable apps last so the preview sees a new profile on first launch.
+          foreach ($app in @('PDF','Reader')) {
+            $name = "Folio $app Electron"
+            $folder = "$env:LOCALAPPDATA\Folio $app"
+            $setup = "$PWD\baseline\Folio-$app-Windows-x64-Setup.exe"
+            $exe = "$folder\Folio $app.exe"
+            $install = Start-Process $setup -ArgumentList "/S /D=$folder" -PassThru
+            if (!$install.WaitForExit(90000) -or $install.ExitCode) { throw "Stable $app setup failed" }
+            Measure-Install $folder
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            if ($app -eq 'PDF') {
+              $process = Start-Process $exe -ArgumentList ('"' + "$samples\edited.pdf" + '"') -PassThru
+              $title = 'edited.pdf'
+            } else {
+              $process = Start-Process $exe -PassThru
+              $title = ' · Folio Reader'
+            }
+            try {
+              Measure-Launch $process $title $timer
+            } finally {
+              if (!$process.HasExited) {
+                $process.Refresh()
+                if (!$process.CloseMainWindow() -or !$process.WaitForExit(30000)) { throw "$name did not close normally" }
+              }
+            }
+            Invoke-Setup "$folder\Uninstall Folio $app.exe" 0
           }
