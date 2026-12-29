@@ -23,9 +23,10 @@ jobs:
           [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
           public static extern uint GetCompressedFileSizeW(string name, System.IntPtr high);
           '@
+          Get-Volume | Format-Table DriveLetter,FileSystem,AllocationUnitSize
           $source = @('Folio PDF.exe','dxcompiler.dll','resources.pak','icudtl.dat','resources\app.asar','d3dcompiler_47.dll','ffmpeg.dll','vk_swiftshader.dll','LICENSES.chromium.html')
-          foreach ($method in @('plain','XPRESS4K','XPRESS8K','XPRESS16K')) {
-            $tmp = "$env:RUNNER_TEMP\test-$method"
+          foreach ($method in @('plain','XPRESS4K','XPRESS8K','XPRESS16K','NTFS')) {
+            $tmp = "$env:LOCALAPPDATA\test-$method"
             New-Item -ItemType Directory -Path $tmp | Out-Null
             $files = foreach ($name in $source) {
               Copy-Item -LiteralPath "$dir\$name" -Destination $tmp
@@ -33,8 +34,12 @@ jobs:
             }
             $timer = [Diagnostics.Stopwatch]::StartNew()
             if ($method -ne 'plain') {
-              & "$env:SystemRoot\System32\compact.exe" /C /I /Q "/EXE:$method" @files
-              if ($LASTEXITCODE) { throw "Failed to compress using $method" }
+              if ($method -eq 'NTFS') {
+                & "$env:SystemRoot\System32\compact.exe" /C @files
+              } else {
+                & "$env:SystemRoot\System32\compact.exe" /C "/EXE:$method" @files
+              }
+              if ($LASTEXITCODE) { Write-Host "Unavailable $method" }
             }
             $timer.Stop()
             $size = 0L
