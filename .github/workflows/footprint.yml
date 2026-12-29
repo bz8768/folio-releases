@@ -1,0 +1,49 @@
+name: Compare Windows disk use
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download verified reference installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v2026.12.29.1 -R bz8768/folio-releases -p Folio-PDF-Windows-x64-Setup.exe
+          if ((Get-FileHash Folio-PDF-Windows-x64-Setup.exe).Hash -ne '127b7c0deafeeece04b5e1560ec32f25bf856525cd64a1749d87304c4b78fc9b') { throw 'Wrong installer' }
+      - name: Measure working copies on a disposable Windows volume
+        run: |
+          $dir = "$env:RUNNER_TEMP\Folio PDF"
+          $setup = Start-Process "$PWD\Folio-PDF-Windows-x64-Setup.exe" -ArgumentList "/S /D=$dir" -PassThru -Wait
+          if ($setup.ExitCode) { throw 'Installation failed' }
+          Add-Type -Name Disk -Namespace Win -MemberDefinition @'
+          [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
+          public static extern uint GetCompressedFileSizeW(string name, System.IntPtr high);
+          '@
+          $source = @('Folio PDF.exe','dxcompiler.dll','resources.pak','icudtl.dat','resources\app.asar','d3dcompiler_47.dll','ffmpeg.dll','vk_swiftshader.dll','LICENSES.chromium.html')
+          foreach ($method in @('plain','XPRESS4K','XPRESS8K','XPRESS16K')) {
+            $tmp = "$env:RUNNER_TEMP\test-$method"
+            New-Item -ItemType Directory -Path $tmp | Out-Null
+            $files = foreach ($name in $source) {
+              Copy-Item -LiteralPath "$dir\$name" -Destination $tmp
+              Join-Path $tmp (Split-Path $name -Leaf)
+            }
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            if ($method -ne 'plain') {
+              & "$env:SystemRoot\System32\compact.exe" /C /I /Q "/EXE:$method" @files
+              if ($LASTEXITCODE) { throw "Failed to compress using $method" }
+            }
+            $timer.Stop()
+            $size = 0L
+            for ($i=0; $i -lt $source.Count; $i++) {
+              $bytes = [Win.Disk]::GetCompressedFileSizeW($files[$i], [IntPtr]::Zero)
+              if ($bytes -eq 4294967295) { throw 'Measurement failed' }
+              $size += $bytes
+              if ((Get-FileHash -LiteralPath $files[$i]).Hash -ne (Get-FileHash -LiteralPath (Join-Path $dir $source[$i])).Hash) { throw 'Contents changed' }
+            }
+            Write-Host "RESULT $method $size bytes after $($timer.ElapsedMilliseconds) ms, every file hash matches"
+            Remove-Item -Recurse -Force $tmp
+          }
