@@ -10,9 +10,12 @@ on:
         description: SHA-256 of Folio-Windows.json on the signing Mac
         required: true
 permissions:
-  contents: read
+  # GitHub restricts draft releases to push access. Only the download step
+  # receives this token. No checkout, third-party action or release write.
+  contents: write
 jobs:
   install:
+    if: github.ref == 'refs/heads/main' && github.repository == 'bz8768/folio-releases'
     runs-on: windows-latest
     timeout-minutes: 12
     steps:
@@ -25,6 +28,7 @@ jobs:
           if ($env:RELEASE_ID -notmatch '^\d+$' -or $env:EXPECTED -notmatch '^[a-f0-9]{64}$') { throw 'Invalid input' }
           $repo = "repos/$env:GITHUB_REPOSITORY/releases"
           $release = gh api "$repo/$env:RELEASE_ID" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to access the draft' }
           foreach ($name in @('Folio-Windows.json', 'Folio-PDF-Windows-x64-Setup.exe', 'Folio-Reader-Windows-x64-Setup.exe')) {
             $asset = $release.assets | Where-Object name -eq $name
             if (!$asset) { throw "Missing $name" }
