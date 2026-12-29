@@ -237,6 +237,11 @@ jobs:
             if ((Get-Item $exe).VersionInfo.ProductVersion -ne $version -or (Get-Content $marker -Raw) -ne $token) {
               throw 'Unexpected version or profile loss during reinstall'
             }
+            if ($app -eq 'Reader') {
+              $link = [Environment]::GetFolderPath('Programs') + '\Folio Reader Preview - Export from Electron.lnk'
+              if (!(Test-Path $link)) { throw 'No legacy library export shortcut' }
+              Copy-Item -LiteralPath "$folder\Folio-Reader-Export.exe" -Destination "$env:RUNNER_TEMP\Folio-Reader-Export.exe"
+            }
             Invoke-Setup $remove 0
             for ($i=0; $i -lt 30 -and (Test-Path $exe); $i++) { Start-Sleep 1 }
             if ((Test-Path $exe) -or (Get-Content "$folder\keep.txt" -Raw) -ne $token -or (Get-Content $marker -Raw) -ne $token) { throw 'Uninstall failed or removed the profile' }
@@ -268,4 +273,28 @@ jobs:
               }
             }
             Invoke-Setup "$folder\Uninstall Folio $app.exe" 0
+          }
+
+      - name: Back up the synthetic stable Reader library with the packaged transfer helper
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = @("Folio Reader","folio-reader") | ForEach-Object { "$env:APPDATA\$_" } |
+            Where-Object { Test-Path "$_\IndexedDB\folio_reader_0.indexeddb.leveldb" } | Select-Object -First 1
+          if (!$src) { throw 'Missing synthetic Reader library' }
+          $work = "$env:RUNNER_TEMP\Temporary transfer"
+          $dest = "$env:RUNNER_TEMP\Sample.folio-reader"
+          New-Item -ItemType Directory -Path $work | Out-Null
+          try {
+            $type = [Reflection.Assembly]::LoadFile("$env:RUNNER_TEMP\Folio-Reader-Export.exe").GetType("ExportReader")
+            $run = $type.GetMethod("Run",[Reflection.BindingFlags]'Static,NonPublic')
+            $null = $run.Invoke($null,[object[]]@([string]$src,$dest,$work))
+            $backup = [IO.File]::ReadAllBytes($dest)
+            if ($backup.Length -lt 100 -or ![Text.Encoding]::UTF8.GetString($backup).StartsWith("FolioReader.Windows.1`n")) {
+              throw 'Invalid library export'
+            }
+            if (!(Test-Path "$src\IndexedDB\folio_reader_0.indexeddb.leveldb")) { throw 'Missing original library' }
+            Write-Host "Verified export from installed stable Reader, $($backup.Length) bytes"
+          } finally {
+            Remove-Item -LiteralPath $work -Force -Recurse -ErrorAction SilentlyContinue
           }
