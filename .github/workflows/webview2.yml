@@ -41,6 +41,11 @@ jobs:
           }
           if ((Get-FileHash Folio-WebView2.json).Hash -ne $env:EXPECTED) { throw 'Unexpected preview feed' }
 
+          # Use the first immutable WebView2 preview to check a real upgrade.
+          gh release download v2026.12.29.3 -R bz8768/folio-releases -p '*-Setup.exe' --dir previous
+          if ($LASTEXITCODE -or
+              (Get-FileHash previous/Folio-PDF-WebView2-Windows-x64-Setup.exe).Hash -ne '1494a4859d7c0a38d09b8a48b620bc23799e12972444fe0b7ee9f0f744966a68' -or
+              (Get-FileHash previous/Folio-Reader-WebView2-Windows-x64-Setup.exe).Hash -ne '5adbd146500c04566a3b4d4da3f0caddbcc28b70d4d7c788f6da5b23e7ff99ef') { throw 'Unexpected previous preview' }
           gh release download v2026.12.29.2 -R bz8768/folio-releases -p '*-Setup.exe' --dir baseline
           if ($LASTEXITCODE -or
               (Get-FileHash baseline/Folio-PDF-Windows-x64-Setup.exe).Hash -ne 'a3f31f22fac490b5b7edea1d1a4df98c2b5a2e5c96adfa1ec83be72fcea7bf16' -or
@@ -153,6 +158,11 @@ jobs:
             } until ($process.MainWindowHandle -ne 0 -and $process.MainWindowTitle.Contains($title))
             $timer.Stop()
             Start-Sleep -Seconds 2
+            Write-Host "$name first document title after $($timer.ElapsedMilliseconds) ms"
+            Measure-Memory $process "$name active"
+          }
+          function Measure-Memory($process, $point) {
+            if ($process.HasExited) { throw 'Window closed during memory test' }
             $list = Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,PrivatePageCount
             $ids = @($process.Id)
             do {
@@ -162,34 +172,29 @@ jobs:
             $bytes = ($list | Where-Object ProcessId -in $ids | Measure-Object PrivatePageCount -Sum).Sum
             $perf = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Property IDProcess,WorkingSetPrivate -ErrorAction SilentlyContinue
             $resident = ($perf | Where-Object IDProcess -in $ids | Measure-Object WorkingSetPrivate -Sum).Sum
-            Write-Host "$name process tree private working set $resident bytes"
-            Write-Host "$name first document title after $($timer.ElapsedMilliseconds) ms, $bytes private bytes across $($ids.Count) processes 2 s later"
+            if ($resident -le 0 -or $bytes -le 0) { throw 'Missing process memory measurements' }
+            Write-Host "$point private working set $resident bytes, committed $bytes bytes across $($ids.Count) processes"
           }
-          function Measure-Reopen($label,$exe,$app,$samples) {
+          function Measure-Reopen($label,$exe,$app,$samples,$brief=$false) {
             $name = "$label reopen"
             Start-Sleep -Seconds 2
             $timer = [Diagnostics.Stopwatch]::StartNew()
             if ($app -eq 'PDF') {
-              $process = Start-Process $exe -ArgumentList ('"' + "$samples\edited.pdf" + '"') -PassThru
-              $title = 'edited.pdf'
+              $process = Start-Process $exe -ArgumentList ('"' + "$samples\compare.pdf" + '"') -PassThru
+              $title = 'compare.pdf'
             } else {
               $process = Start-Process $exe -PassThru
               $title = ' · Folio Reader'
             }
             try {
               Measure-Launch $process $title $timer
+              if ($brief) { return }
+              # Let the document stay visible, then compare the minimized state separately.
+              Start-Sleep -Seconds 18
+              Measure-Memory $process "$label reading"
               if (![Win.Disk]::ShowWindowAsync($process.MainWindowHandle,6)) { throw 'Minimize request failed' }
               Start-Sleep -Seconds 6
-              $list = Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,PrivatePageCount
-              $ids = @($process.Id)
-              do {
-                $children = @($list | Where-Object { $_.ParentProcessId -in $ids -and $_.ProcessId -notin $ids })
-                foreach ($child in $children) { $ids += $child.ProcessId }
-              } while ($children.Count)
-              $perf = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Property IDProcess,WorkingSetPrivate
-              $resident = ($perf | Where-Object IDProcess -in $ids | Measure-Object WorkingSetPrivate -Sum).Sum
-              $bytes = ($list | Where-Object ProcessId -in $ids | Measure-Object PrivatePageCount -Sum).Sum
-              Write-Host "$label minimized for 6s private working set $resident bytes, committed $bytes bytes"
+              Measure-Memory $process "$label minimized"
             } finally {
               if (!$process.HasExited) {
                 $process.Refresh()
@@ -238,7 +243,19 @@ jobs:
             $remove = "$folder\Uninstall $name.exe"
             $setup = "$PWD\Folio-$app-WebView2-Windows-x64-Setup.exe"
             $version = Get-Content -LiteralPath "$id-version.txt" -Raw
+            $older = "$PWD\previous\Folio-$app-WebView2-Windows-x64-Setup.exe"
+            Invoke-Setup $older 0
+            $original = (Get-Item $exe).VersionInfo.ProductVersion
+            if ([version]$original -ge [version]$version) { throw 'Expected a newer candidate' }
+            if ($app -eq 'PDF') { Copy-Item "$folder\ui\pdf\practice.pdf" "$samples\compare.pdf" }
+            Measure-Reopen "$name previous initial" $exe $app $samples $true
+            Measure-Reopen "$name previous" $exe $app $samples
+            $survivor = "$profileRoot\upgrade-probe.txt"
+            Set-Content -LiteralPath $survivor -Value $original -NoNewline
             Invoke-Setup $setup 0
+            Invoke-Setup $older 3
+            if ((Get-Content $survivor -Raw) -ne $original) { throw 'Profile lost on upgrade' }
+            Write-Host "Verified $name upgrade $original to $version and downgrade rejection"
             if (!(Test-Path $remove) -or !(Test-Path "$folder\THIRD-PARTY-NOTICES.txt") -or
                 (Get-Item $exe).VersionInfo.ProductVersion -ne $version) { throw "Incorrect $name installation" }
             Measure-Install $folder
