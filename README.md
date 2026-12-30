@@ -11,7 +11,7 @@
 
 ## Optional Windows WebView2 previews
 
-[Try the smaller Windows x64 installers](https://github.com/bz8768/folio-releases/releases/tag/v2026.12.29.3). They share the Microsoft Edge WebView2 runtime and install alongside the stable apps. Each preview keeps separate data and checks for signed preview updates. Save edits to copies of your PDFs when trying the new editor.
+[Try the smaller Windows x64 installers](https://github.com/bz8768/folio-releases/releases/tag/v2026.12.30.1). They share the Microsoft Edge WebView2 runtime and install alongside the stable apps. Each preview keeps separate data and checks for signed preview updates. Save edits to copies of your PDFs when trying the new editor.
 
 **Moving a Reader library** requires an empty preview profile. Close the old Reader, install the preview, then use **Folio Reader Preview - Export from Electron** in Start. Keep the unencrypted backup private. Choose the backup when you first open the preview. The old and new libraries stay independent. See the preview release notes for details.
 
